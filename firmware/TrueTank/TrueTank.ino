@@ -1,3 +1,11 @@
+// True Tank - Team OffGrid
+//
+// The two copper plates of the probe are the timing capacitor of an NE555 astable.
+// When the probe goes into a liquid with a higher dielectric constant the capacitance
+// goes up and the 555 frequency goes down. The ESP32 counts that frequency, compares it
+// with the frequency it saw in air at power-on, and shows the result on the LCD and on a
+// dashboard served over its own Wi-Fi (http://192.168.4.1).
+
 #include <WiFi.h>
 #include <WebServer.h>
 #include <Wire.h>
@@ -5,24 +13,46 @@
 #include <OneWire.h>
 #include <DallasTemperature.h>
 
-#define PULSE_PIN 4
-#define ONE_WIRE_BUS 27
+// ---------- Pins ----------
+const int NE555_OUTPUT_PIN = 4;    // 555 pin 3, through a 5V -> 3.3V divider
+const int TEMP_SENSOR_PIN  = 27;   // DS18B20 data, 4.7k pull-up to 3.3V
+const int LCD_SDA_PIN      = 21;
+const int LCD_SCL_PIN      = 22;
 
-const char* apSSID = "TrueTank_v2";
-const char* apPASS = "12345678";
+// ---------- Wi-Fi ----------
+const char* WIFI_NAME     = "TrueTank_v2";
+const char* WIFI_PASSWORD = "12345678";   // needs to be at least 8 characters
 
-WebServer server(80);
+// ---------- Thresholds ----------
+// How far the frequency has dropped below the air reading (in Hz).
+// Dip the probe in each test liquid, note the "D:" value on the LCD,
+// and put each limit halfway between two neighbouring liquids.
+const float AIR_LIMIT_HZ    = 800;     // drop below this          -> Air / Dry
+const float PETROL_LIMIT_HZ = 4500;    // between air and this     -> Pure Petrol
+const float E20_LIMIT_HZ    = 12000;   // between petrol and this  -> E20 Blend
+                                       // anything bigger          -> Water Detected
+
+// ---------- Timing ----------
+const int SAMPLES_PER_READING     = 5;     // we take the median of these
+const int SAMPLE_WINDOW_MS        = 20;    // how long each sample counts pulses
+const int AIR_READINGS            = 10;    // averaged to get the air baseline
+const unsigned long READ_EVERY_MS = 400;
+const unsigned long TEMP_EVERY_MS = 1000;
+const float SMOOTHING             = 0.2;   // weight of a new reading
+const float IGNORE_CHANGE_HZ      = 25;    // smaller changes are treated as noise
+
+WebServer webServer(80);
 LiquidCrystal_I2C lcd(0x27, 16, 2);
-OneWire oneWire(ONE_WIRE_BUS);
-DallasTemperature sensors(&oneWire);
+OneWire oneWireBus(TEMP_SENSOR_PIN);
+DallasTemperature tempSensor(&oneWireBus);
 
 volatile uint32_t pulseCount = 0;
-float smoothFreq = 0;
-float airBaseline = 0;
-float currentTemp = 26.4;
-String fuelStatus = "Calibrating";
+float frequencyHz   = 0;        // smoothed reading
+float airBaselineHz = 0;        // reading with the probe dry
+float fuelTempC     = NAN;      // stays NAN if the DS18B20 isn't connected
+String fuelStatus   = "Calibrating";
 
-const char INDEX_HTML[] PROGMEM = R"rawliteral(
+const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -30,396 +60,904 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>True Tank v2.0</title>
 <style>
-:root{color-scheme:dark;--bg:#0a0e12;--card:#11181e;--card2:#0c1217;--ink:#e3e9ee;--mut:#8a97a3;--line:#222d36;--brand:#f5a524;--ok:#22c55e;--bad:#ef4444;--c:#64748b;
---sans:Bahnschrift,"Segoe UI",Roboto,system-ui,sans-serif;--mono:Consolas,"SF Mono",Menlo,monospace;--e:cubic-bezier(.22,1,.36,1)}
-*{box-sizing:border-box}
-html,body{margin:0}
-body{background:var(--bg);color:var(--ink);font:15px/1.5 var(--sans);min-height:100vh;overflow-x:hidden}
-.bg{position:fixed;inset:0;z-index:-1;pointer-events:none;background-image:linear-gradient(rgba(255,255,255,.03) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,.03) 1px,transparent 1px);background-size:32px 32px}
-.bg i{position:absolute;left:-10vmax;top:-18vmax;width:60vmax;height:50vmax;border-radius:50%;background:var(--c);opacity:.16;filter:blur(80px);transition:background 1s;animation:drift 20s ease-in-out infinite alternate}
-@keyframes drift{to{transform:translate(14vmax,10vmax) scale(1.1)}}
-header{position:sticky;top:0;z-index:5;background:rgba(10,14,18,.8);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);border-bottom:1px solid var(--line)}
-.top{max-width:1180px;margin:0 auto;padding:12px 16px;display:flex;flex-wrap:wrap;gap:10px 18px;align-items:center}
-.brand{display:flex;align-items:center;gap:12px;margin-right:auto}
-.brand b{display:block;font-size:23px;letter-spacing:.12em;line-height:1}
-.brand b span{color:var(--brand)}
-.brand b em{font-style:normal;font-size:13px;letter-spacing:.05em;color:var(--mut);margin-left:4px;font-family:var(--mono)}
-.brand small{display:block;font-size:11px;letter-spacing:.16em;text-transform:uppercase;color:var(--mut);margin-top:4px}
-.logo{width:32px;height:38px;flex:none}
-.logo .sh{fill:none;stroke:var(--ink);stroke-width:2}
-.logo .rd{stroke:var(--brand);stroke-width:2;stroke-linecap:round}
-.fill{fill:var(--c);transition:fill .8s}
-.lw{animation:lw 2.6s linear infinite}
-@keyframes lw{to{transform:translateX(-20px)}}
-.sw{display:flex;align-items:center;gap:9px;cursor:pointer;font-size:14px;color:var(--mut);user-select:none}
-.sw input{position:absolute;opacity:0;width:1px;height:1px}
-.tr{width:42px;height:24px;border-radius:99px;background:#1b252d;border:1px solid var(--line);position:relative;transition:background .3s}
-.tr:after{content:"";position:absolute;left:3px;top:3px;width:16px;height:16px;border-radius:50%;background:var(--mut);transition:transform .35s var(--e),background .3s}
-.sw input:checked+.tr{background:color-mix(in srgb,var(--brand) 35%,#1b252d)}
-.sw input:checked+.tr:after{transform:translateX(18px);background:var(--brand)}
-.sw input:focus-visible+.tr{outline:2px solid var(--brand);outline-offset:2px}
-.pill{display:inline-flex;align-items:center;gap:8px;padding:6px 12px;border-radius:99px;font-size:13px;font-weight:600;white-space:nowrap;border:1px solid}
-.pill i{width:9px;height:9px;border-radius:50%;background:currentColor;animation:pulse 1.4s infinite}
-.pill.ok{color:var(--ok);background:rgba(34,197,94,.1);border-color:rgba(34,197,94,.35)}
-.pill.bad{color:var(--bad);background:rgba(239,68,68,.1);border-color:rgba(239,68,68,.4)}
-.pill.bad i{animation:blink 1s steps(2) infinite}
-.pill.demo{color:var(--brand);background:rgba(245,165,36,.1);border-color:rgba(245,165,36,.4)}
-@keyframes pulse{0%{box-shadow:0 0 0 0 currentColor}70%,100%{box-shadow:0 0 0 7px transparent}}
-@keyframes blink{50%{opacity:.25}}
-main{max-width:1180px;margin:0 auto;padding:16px;display:grid;gap:16px;grid-template-columns:repeat(12,minmax(0,1fr))}
-.card{grid-column:span 12;background:var(--card);border:1px solid var(--line);border-radius:18px;padding:18px;min-width:0;animation:rise .7s var(--e) both;animation-delay:calc(var(--i,0)*70ms)}
-@keyframes rise{from{opacity:0;transform:translateY(20px)}}
-.card h2{margin:0 0 12px;font-size:12px;letter-spacing:.16em;text-transform:uppercase;color:var(--mut);font-weight:600}
-.s4{grid-column:span 4}.s7{grid-column:span 7}.s5{grid-column:span 5}
-@media(max-width:900px){.s4,.s7,.s5{grid-column:span 12}}
-.stale .live{opacity:.5;filter:saturate(.4);transition:opacity .4s,filter .4s}
-.alarm{grid-column:span 12;display:none;align-items:center;gap:12px;padding:14px 18px;border-radius:14px;background:rgba(239,68,68,.16);border:1px solid var(--bad);color:#fecaca;font-weight:600;animation:alarm 1.2s ease-in-out infinite}
-.alarm.on{display:flex}
-.alarm b{font-size:22px;line-height:1}
-@keyframes alarm{50%{background:rgba(239,68,68,.34);box-shadow:0 0 28px rgba(239,68,68,.45)}}
-.hero{display:grid;grid-template-columns:140px minmax(0,1fr);gap:20px 28px;align-items:center;padding:24px 28px;background:linear-gradient(120deg,color-mix(in srgb,var(--c) 16%,transparent),transparent 60%),var(--card);border-color:color-mix(in srgb,var(--c) 45%,var(--line));transition:border-color .8s}
-@media(max-width:560px){.hero{grid-template-columns:1fr;justify-items:center;text-align:center;padding:20px}.hero .row{justify-content:center}}
-.eb{font-size:12px;letter-spacing:.2em;text-transform:uppercase;color:var(--c);font-weight:700;margin-bottom:6px;transition:color .8s}
-#st{display:block;font-size:clamp(34px,7vw,64px);font-weight:700;line-height:1;letter-spacing:.02em;text-transform:uppercase;color:var(--c);transition:color .8s;word-break:break-word;text-shadow:0 0 30px color-mix(in srgb,var(--c) 40%,transparent)}
-#st.sw2{animation:swap .55s var(--e)}
-@keyframes swap{from{opacity:.2;transform:translateY(12px);filter:blur(6px)}}
-#sd{color:var(--mut);margin:10px 0 0}
-.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:12px}
-.tag{font-size:12px;padding:4px 10px;border-radius:99px;background:#19232b;color:var(--mut);font-family:var(--mono)}
-.tank{width:140px;height:186px}
-.tank .gl{fill:none;stroke:var(--mut);stroke-width:2.5;opacity:.6}
-.tank .pr{stroke:#c27a3e;stroke-width:4;stroke-linecap:round}
-#lq{transition:transform 1.3s var(--e);transform:translateY(150px)}
-.w1{animation:wv 3s linear infinite}.w2{animation:wv 5s linear infinite reverse;opacity:.45}
-@keyframes wv{to{transform:translateX(-60px)}}
-.bb{fill:#fff;opacity:0;animation:bb 3.4s ease-in infinite}
-.bb:nth-of-type(2){animation-delay:1.2s}.bb:nth-of-type(3){animation-delay:2.2s}
-@keyframes bb{15%{opacity:.6}to{transform:translateY(-110px);opacity:0}}
-.dry .bb{display:none}
-.k{font-size:13px;color:var(--mut)}
-.v{font-family:var(--mono);font-size:34px;font-weight:700;line-height:1.15;margin:4px 0 2px;font-variant-numeric:tabular-nums}
-.v small{font-size:15px;color:var(--mut);font-weight:500;margin-left:4px}
-.ibar{height:12px;border-radius:99px;background:#19232b;overflow:hidden;margin:10px 0 6px;position:relative}
-.ibar i{position:absolute;inset:0 auto 0 0;width:0;border-radius:99px;background:linear-gradient(90deg,#10b981,#f59e0b 55%,#ef4444);background-size:var(--bw,100%) 100%;transition:width .8s var(--e)}
-.scale{display:flex;justify-content:space-between;font-size:11px;color:var(--mut)}
-canvas{display:block;width:100%;height:260px}
-.btn{font:inherit;font-weight:600;cursor:pointer;border-radius:10px;padding:9px 16px;border:1px solid var(--line);background:#19232b;color:var(--ink);transition:transform .18s var(--e),box-shadow .2s}
-.btn:hover{transform:translateY(-2px);box-shadow:0 8px 18px rgba(0,0,0,.4)}
-.btn:active{transform:scale(.96)}
-.btn.p{background:var(--brand);color:#1c1200;border-color:transparent}
-.cal{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:12px 0}
-.box{background:var(--card2);border:1px solid var(--line);border-radius:12px;padding:10px 12px}
-.box .v{font-size:22px}
-table{width:100%;border-collapse:collapse;font-size:14px}
-th,td{text-align:left;padding:8px 6px;border-bottom:1px solid var(--line)}
-th{font-size:12px;color:var(--mut);font-weight:600}
-td.m{font-family:var(--mono)}
-tbody tr:first-child{animation:slin .4s var(--e)}
-@keyframes slin{from{opacity:0;transform:translateX(-8px)}}
-.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:7px}
-.note{font-size:13px;color:var(--mut);margin:10px 0 0}
-footer{max-width:1180px;margin:0 auto;padding:16px 16px 30px;color:var(--mut);font-size:13px;display:flex;flex-wrap:wrap;justify-content:space-between;gap:6px}
-#toast{position:fixed;left:50%;bottom:22px;transform:translate(-50%,90px);opacity:0;background:var(--ink);color:var(--bg);padding:10px 16px;border-radius:12px;font-size:14px;transition:transform .4s var(--e),opacity .3s;max-width:calc(100% - 32px)}
-#toast.on{transform:translate(-50%,0);opacity:1}
-@media(prefers-reduced-motion:reduce){,:before,*:after{animation:none!important;transition:none!important}}
+:root {
+  color-scheme: dark;
+  --bg: #0a0e12; --card: #11181e; --card-dark: #0c1217; --text: #e3e9ee; --muted: #8a97a3;
+  --border: #222d36; --brand: #f5a524; --good: #22c55e; --bad: #ef4444;
+  --status-color: #64748b;
+  --sans: Bahnschrift, "Segoe UI", Roboto, system-ui, sans-serif;
+  --mono: Consolas, "SF Mono", Menlo, monospace;
+  --ease: cubic-bezier(.22, 1, .36, 1);
+}
+* { box-sizing: border-box }
+html, body { margin: 0 }
+body { background: var(--bg); color: var(--text); font: 15px/1.5 var(--sans); min-height: 100vh; overflow-x: hidden }
+
+/* grid pattern and a coloured glow behind everything */
+.background { position: fixed; inset: 0; z-index: -1; pointer-events: none;
+  background-image: linear-gradient(rgba(255,255,255,.03) 1px, transparent 1px), linear-gradient(90deg, rgba(255,255,255,.03) 1px, transparent 1px);
+  background-size: 32px 32px }
+.background .glow { position: absolute; left: -10vmax; top: -18vmax; width: 60vmax; height: 50vmax; border-radius: 50%;
+  background: var(--status-color); opacity: .16; filter: blur(80px); transition: background 1s; animation: drift 20s ease-in-out infinite alternate }
+@keyframes drift { to { transform: translate(14vmax, 10vmax) scale(1.1) } }
+
+/* header */
+header { position: sticky; top: 0; z-index: 5; background: rgba(10,14,18,.8); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); border-bottom: 1px solid var(--border) }
+.header-row { max-width: 1180px; margin: 0 auto; padding: 12px 16px; display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center }
+.brand { display: flex; align-items: center; gap: 12px; margin-right: auto }
+.brand b { display: block; font-size: 23px; letter-spacing: .12em; line-height: 1 }
+.brand b span { color: var(--brand) }
+.brand b em { font-style: normal; font-size: 13px; letter-spacing: .05em; color: var(--muted); margin-left: 4px; font-family: var(--mono) }
+.brand small { display: block; font-size: 11px; letter-spacing: .16em; text-transform: uppercase; color: var(--muted); margin-top: 4px }
+.logo { width: 32px; height: 38px; flex: none }
+.logo-tank { fill: none; stroke: var(--text); stroke-width: 2 }
+.logo-plate { stroke: var(--brand); stroke-width: 2; stroke-linecap: round }
+.liquid-fill { fill: var(--status-color); transition: fill .8s }
+.logo-wave { animation: logo-wave 2.6s linear infinite }
+@keyframes logo-wave { to { transform: translateX(-20px) } }
+
+/* demo mode switch */
+.switch { display: flex; align-items: center; gap: 9px; cursor: pointer; font-size: 14px; color: var(--muted); user-select: none }
+.switch input { position: absolute; opacity: 0; width: 1px; height: 1px }
+.switch-track { width: 42px; height: 24px; border-radius: 99px; background: #1b252d; border: 1px solid var(--border); position: relative; transition: background .3s }
+.switch-track:after { content: ""; position: absolute; left: 3px; top: 3px; width: 16px; height: 16px; border-radius: 50%; background: var(--muted); transition: transform .35s var(--ease), background .3s }
+.switch input:checked + .switch-track { background: color-mix(in srgb, var(--brand) 35%, #1b252d) }
+.switch input:checked + .switch-track:after { transform: translateX(18px); background: var(--brand) }
+.switch input:focus-visible + .switch-track { outline: 2px solid var(--brand); outline-offset: 2px }
+
+/* connection status */
+.pill { display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 99px; font-size: 13px; font-weight: 600; white-space: nowrap; border: 1px solid }
+.pill i { width: 9px; height: 9px; border-radius: 50%; background: currentColor; animation: pulse 1.4s infinite }
+.pill.ok { color: var(--good); background: rgba(34,197,94,.1); border-color: rgba(34,197,94,.35) }
+.pill.bad { color: var(--bad); background: rgba(239,68,68,.1); border-color: rgba(239,68,68,.4) }
+.pill.bad i { animation: blink 1s steps(2) infinite }
+.pill.demo { color: var(--brand); background: rgba(245,165,36,.1); border-color: rgba(245,165,36,.4) }
+@keyframes pulse { 0% { box-shadow: 0 0 0 0 currentColor } 70%, 100% { box-shadow: 0 0 0 7px transparent } }
+@keyframes blink { 50% { opacity: .25 } }
+
+/* layout */
+main { max-width: 1180px; margin: 0 auto; padding: 16px; display: grid; gap: 16px; grid-template-columns: repeat(12, minmax(0, 1fr)) }
+.card { grid-column: span 12; background: var(--card); border: 1px solid var(--border); border-radius: 18px; padding: 18px; min-width: 0;
+  animation: rise .7s var(--ease) both; animation-delay: calc(var(--order, 0) * 70ms) }
+@keyframes rise { from { opacity: 0; transform: translateY(20px) } }
+.card h2 { margin: 0 0 12px; font-size: 12px; letter-spacing: .16em; text-transform: uppercase; color: var(--muted); font-weight: 600 }
+.third { grid-column: span 4 }
+.wide { grid-column: span 7 }
+.narrow { grid-column: span 5 }
+@media (max-width: 900px) { .third, .wide, .narrow { grid-column: span 12 } }
+.stale .live { opacity: .5; filter: saturate(.4); transition: opacity .4s, filter .4s }
+
+/* water alarm */
+.alarm { grid-column: span 12; display: none; align-items: center; gap: 12px; padding: 14px 18px; border-radius: 14px; background: rgba(239,68,68,.16);
+  border: 1px solid var(--bad); color: #fecaca; font-weight: 600; animation: alarm 1.2s ease-in-out infinite }
+.alarm.on { display: flex }
+.alarm b { font-size: 22px; line-height: 1 }
+@keyframes alarm { 50% { background: rgba(239,68,68,.34); box-shadow: 0 0 28px rgba(239,68,68,.45) } }
+
+/* main status card */
+.status-card { display: grid; grid-template-columns: 140px minmax(0, 1fr); gap: 20px 28px; align-items: center; padding: 24px 28px;
+  background: linear-gradient(120deg, color-mix(in srgb, var(--status-color) 16%, transparent), transparent 60%), var(--card);
+  border-color: color-mix(in srgb, var(--status-color) 45%, var(--border)); transition: border-color .8s }
+@media (max-width: 560px) { .status-card { grid-template-columns: 1fr; justify-items: center; text-align: center; padding: 20px } .status-card .row { justify-content: center } }
+.status-label { font-size: 12px; letter-spacing: .2em; text-transform: uppercase; color: var(--status-color); font-weight: 700; margin-bottom: 6px; transition: color .8s }
+#status-text { display: block; font-size: clamp(34px, 7vw, 64px); font-weight: 700; line-height: 1; letter-spacing: .02em; text-transform: uppercase;
+  color: var(--status-color); transition: color .8s; word-break: break-word; text-shadow: 0 0 30px color-mix(in srgb, var(--status-color) 40%, transparent) }
+#status-text.swap { animation: swap .55s var(--ease) }
+@keyframes swap { from { opacity: .2; transform: translateY(12px); filter: blur(6px) } }
+#status-description { color: var(--muted); margin: 10px 0 0 }
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 12px }
+.tag { font-size: 12px; padding: 4px 10px; border-radius: 99px; background: #19232b; color: var(--muted); font-family: var(--mono) }
+
+/* tank drawing */
+.tank { width: 140px; height: 186px }
+.tank-glass { fill: none; stroke: var(--muted); stroke-width: 2.5; opacity: .6 }
+.tank-plate { stroke: #c27a3e; stroke-width: 4; stroke-linecap: round }
+#liquid { transition: transform 1.3s var(--ease); transform: translateY(150px) }
+.wave-front { animation: wave 3s linear infinite }
+.wave-back { animation: wave 5s linear infinite reverse; opacity: .45 }
+@keyframes wave { to { transform: translateX(-60px) } }
+.bubble { fill: #fff; opacity: 0; animation: bubble 3.4s ease-in infinite }
+.bubble:nth-of-type(2) { animation-delay: 1.2s }
+.bubble:nth-of-type(3) { animation-delay: 2.2s }
+@keyframes bubble { 15% { opacity: .6 } to { transform: translateY(-110px); opacity: 0 } }
+.dry .bubble { display: none }
+
+/* number cards */
+.label { font-size: 13px; color: var(--muted) }
+.value { font-family: var(--mono); font-size: 34px; font-weight: 700; line-height: 1.15; margin: 4px 0 2px; font-variant-numeric: tabular-nums }
+.value small { font-size: 15px; color: var(--muted); font-weight: 500; margin-left: 4px }
+.index-track { height: 12px; border-radius: 99px; background: #19232b; overflow: hidden; margin: 10px 0 6px; position: relative }
+#index-bar { position: absolute; inset: 0 auto 0 0; width: 0; border-radius: 99px; background: linear-gradient(90deg, #10b981, #f59e0b 55%, #ef4444);
+  background-size: var(--bar-width, 100%) 100%; transition: width .8s var(--ease) }
+.scale { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted) }
+canvas { display: block; width: 100%; height: 260px }
+
+/* calibration card */
+.btn { font: inherit; font-weight: 600; cursor: pointer; border-radius: 10px; padding: 9px 16px; border: 1px solid var(--border); background: #19232b; color: var(--text);
+  transition: transform .18s var(--ease), box-shadow .2s }
+.btn:hover { transform: translateY(-2px); box-shadow: 0 8px 18px rgba(0,0,0,.4) }
+.btn:active { transform: scale(.96) }
+.btn.primary { background: var(--brand); color: #1c1200; border-color: transparent }
+.baseline-boxes { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 12px 0 }
+.box { background: var(--card-dark); border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px }
+.box .value { font-size: 22px }
+table { width: 100%; border-collapse: collapse; font-size: 14px }
+th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--border) }
+th { font-size: 12px; color: var(--muted); font-weight: 600 }
+td.mono { font-family: var(--mono) }
+tbody tr:first-child { animation: slide-in .4s var(--ease) }
+@keyframes slide-in { from { opacity: 0; transform: translateX(-8px) } }
+.dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 7px }
+
+footer { max-width: 1180px; margin: 0 auto; padding: 16px 16px 30px; color: var(--muted); font-size: 13px; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px }
+#toast { position: fixed; left: 50%; bottom: 22px; transform: translate(-50%, 90px); opacity: 0; background: var(--text); color: var(--bg); padding: 10px 16px;
+  border-radius: 12px; font-size: 14px; transition: transform .4s var(--ease), opacity .3s; max-width: calc(100% - 32px) }
+#toast.show { transform: translate(-50%, 0); opacity: 1 }
+@media (prefers-reduced-motion: reduce) { *, *:before, *:after { animation: none !important; transition: none !important } }
 </style>
 </head>
 <body>
-<div class="bg"><i></i></div>
-<header><div class="top">
+<div class="background"><div class="glow"></div></div>
+
+<header><div class="header-row">
   <div class="brand">
-    <svg class="logo" viewBox="0 0 34 40" aria-hidden="true"><defs><clipPath id="lc"><rect x="3" y="7" width="28" height="30" rx="6"/></clipPath></defs><g clip-path="url(#lc)"><path class="fill lw" d="M0 21Q5 18 10 21T20 21T30 21T40 21T50 21T60 21V40H0Z"/></g><rect class="sh" x="3" y="7" width="28" height="30" rx="6"/><line class="rd" x1="13" y1="2" x2="13" y2="31"/><line class="rd" x1="21" y1="2" x2="21" y2="31"/></svg>
+    <svg class="logo" viewBox="0 0 34 40" aria-hidden="true">
+      <defs><clipPath id="logo-clip"><rect x="3" y="7" width="28" height="30" rx="6"/></clipPath></defs>
+      <g clip-path="url(#logo-clip)"><path class="liquid-fill logo-wave" d="M0 21Q5 18 10 21T20 21T30 21T40 21T50 21T60 21V40H0Z"/></g>
+      <rect class="logo-tank" x="3" y="7" width="28" height="30" rx="6"/>
+      <line class="logo-plate" x1="13" y1="2" x2="13" y2="31"/><line class="logo-plate" x1="21" y1="2" x2="21" y2="31"/>
+    </svg>
     <div><b>TRUE <span>TANK</span><em>v2.0</em></b><small>Fuel quality &amp; ethanol blend analyzer</small></div>
   </div>
-  <label class="sw"><input type="checkbox" id="demo"><span class="tr"></span>Demo Simulation Mode</label>
-  <span class="pill bad" id="pill" role="status"><i></i><span id="pt">Disconnected / Reconnecting...</span></span>
+  <label class="switch"><input type="checkbox" id="demo-toggle"><span class="switch-track"></span>Demo Simulation Mode</label>
+  <span class="pill bad" id="connection-pill" role="status"><i></i><span id="connection-text">Disconnected / Reconnecting...</span></span>
 </div></header>
 
 <main id="main">
   <div class="alarm" id="alarm" role="alert"><b>⚠️</b><span>WATER DETECTED. Do not use this fuel. Drain the tank and inspect it before refuelling.</span></div>
 
-  <section class="card hero live" style="--i:0" aria-live="polite">
+  <section class="card status-card live" style="--order:0" aria-live="polite">
     <svg class="tank dry" id="tank" viewBox="0 0 120 170" aria-hidden="true">
-      <defs><clipPath id="tc"><rect x="12" y="14" width="96" height="148" rx="16"/></clipPath></defs>
-      <g clip-path="url(#tc)"><g id="lq">
-        <path class="fill w2" d="M0 14Q15 4 30 14T60 14T90 14T120 14T150 14T180 14T210 14V220H0Z"/>
-        <path class="fill w1" d="M0 18Q15 10 30 18T60 18T90 18T120 18T150 18T180 18T210 18V220H0Z"/>
-        <circle class="bb" cx="40" cy="140" r="3"/><circle class="bb" cx="66" cy="150" r="2.2"/><circle class="bb" cx="84" cy="135" r="2.6"/>
+      <defs><clipPath id="tank-clip"><rect x="12" y="14" width="96" height="148" rx="16"/></clipPath></defs>
+      <g clip-path="url(#tank-clip)"><g id="liquid">
+        <path class="liquid-fill wave-back" d="M0 14Q15 4 30 14T60 14T90 14T120 14T150 14T180 14T210 14V220H0Z"/>
+        <path class="liquid-fill wave-front" d="M0 18Q15 10 30 18T60 18T90 18T120 18T150 18T180 18T210 18V220H0Z"/>
+        <circle class="bubble" cx="40" cy="140" r="3"/><circle class="bubble" cx="66" cy="150" r="2.2"/><circle class="bubble" cx="84" cy="135" r="2.6"/>
       </g></g>
-      <rect class="gl" x="12" y="14" width="96" height="148" rx="16"/>
-      <line class="pr" x1="50" y1="2" x2="50" y2="138"/><line class="pr" x1="70" y1="2" x2="70" y2="138"/>
+      <rect class="tank-glass" x="12" y="14" width="96" height="148" rx="16"/>
+      <line class="tank-plate" x1="50" y1="2" x2="50" y2="138"/><line class="tank-plate" x1="70" y1="2" x2="70" y2="138"/>
     </svg>
     <div>
-      <div class="eb">Fuel status</div>
-      <span id="st">Waiting…</span>
-      <p id="sd">Waiting for the first reading from the ESP32.</p>
+      <div class="status-label">Fuel status</div>
+      <span id="status-text">Waiting…</span>
+      <p id="status-description">Waiting for the first reading from the ESP32.</p>
       <div class="row" id="tags"></div>
     </div>
   </section>
 
-  <section class="card s4 live" style="--i:1">
-    <div class="k">Capacitance frequency</div>
-    <div class="v"><span id="fq">--</span><small>Hz</small></div>
-    <div class="k" id="fqn">NE555 output, counted by the ESP32</div>
+  <section class="card third live" style="--order:1">
+    <div class="label">Capacitance frequency</div>
+    <div class="value"><span id="frequency">--</span><small>Hz</small></div>
+    <div class="label">NE555 output, counted by the ESP32</div>
   </section>
-  <section class="card s4 live" style="--i:2">
-    <div class="k">Fuel temperature</div>
-    <div class="v"><span id="tp">--</span><small>°C</small></div>
-    <div class="k" id="tpn">Probe temperature sensor</div>
+  <section class="card third live" style="--order:2">
+    <div class="label">Fuel temperature</div>
+    <div class="value"><span id="temperature">--</span><small>°C</small></div>
+    <div class="label">Probe temperature sensor</div>
   </section>
-  <section class="card s4 live" style="--i:3">
-    <div class="k">Ethanol / contamination index (estimated)</div>
-    <div class="v"><span id="ix">--</span><small>%</small></div>
-    <div class="ibar"><i id="ib"></i></div>
+  <section class="card third live" style="--order:3">
+    <div class="label">Ethanol / contamination index (estimated)</div>
+    <div class="value"><span id="index-value">--</span><small>%</small></div>
+    <div class="index-track"><i id="index-bar"></i></div>
     <div class="scale"><span>Pure</span><span>E20 range</span><span>Water</span></div>
-    <div class="k" id="ixn" style="margin-top:6px">Set the air baseline to enable</div>
+    <div class="label" id="index-note" style="margin-top:6px">Set the air baseline to enable</div>
   </section>
 
-  <section class="card s7 live" style="--i:4">
+  <section class="card wide live" style="--order:4">
     <h2>Frequency, last 40 readings</h2>
-    <canvas id="cv" aria-label="Line chart of the last 40 frequency readings"></canvas>
+    <canvas id="chart" aria-label="Line chart of the last 40 frequency readings"></canvas>
   </section>
 
-  <section class="card s5" style="--i:5">
+  <section class="card narrow" style="--order:5">
     <h2>Calibration / tare</h2>
-    <div class="k">Hold the clean, dry probe in air, then press <b>Set Air Baseline</b>. Each liquid you dip is then shown as a drop from that baseline.</div>
-    <div class="cal">
-      <div class="box"><div class="k">Air baseline</div><div class="v" id="bs">--</div></div>
-      <div class="box"><div class="k">Drop now</div><div class="v" id="dr">--</div></div>
+    <div class="label">Hold the clean, dry probe in air, then press <b>Set Air Baseline</b>. Each liquid you dip is then shown as a drop from that baseline.</div>
+    <div class="baseline-boxes">
+      <div class="box"><div class="label">Air baseline</div><div class="value" id="baseline-value">--</div></div>
+      <div class="box"><div class="label">Drop now</div><div class="value" id="drop-value">--</div></div>
     </div>
     <div class="row" style="margin-top:0">
-      <button class="btn p" id="tare">Set Air Baseline</button>
-      <button class="btn" id="clr">Clear</button>
+      <button class="btn primary" id="set-baseline">Set Air Baseline</button>
+      <button class="btn" id="clear-baseline">Clear</button>
     </div>
-    <table style="margin-top:14px"><thead><tr><th>Time</th><th>Sample</th><th>Hz</th><th>Drop</th></tr></thead><tbody id="smp"><tr><td colspan="4" class="k">Dipped samples appear here.</td></tr></tbody></table>
+    <table style="margin-top:14px">
+      <thead><tr><th>Time</th><th>Sample</th><th>Hz</th><th>Drop</th></tr></thead>
+      <tbody id="sample-rows"><tr><td colspan="4" class="label">Dipped samples appear here.</td></tr></tbody>
+    </table>
   </section>
 </main>
+
 <footer><span><b>TRUE TANK v2.0</b> · ESP32 + NE555 capacitive probe</span><span>Runs offline from the ESP32</span></footer>
 <div id="toast" role="status"></div>
 
 <script>
-(function(){
-'use strict';
-var $=function(i){return document.getElementById(i)};
-var RM=window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches;
-var POLL=500,TIMEOUT=1500,N=40;
-var PETROL_DROP=45,WATER_DROP=90;
-var K={
- air:{c:'#64748b',d:'Probe is in open air or the tank is dry.'},
- petrol:{c:'#10b981',d:'Clean petrol. Safe to use.'},
- e20:{c:'#f59e0b',d:'Petrol blended with about 20% ethanol. Check that the vehicle supports E20.'},
- water:{c:'#ef4444',d:'Water contamination detected. Do not use this fuel.'},
- other:{c:'#38bdf8',d:'Status reported by the ESP32.'}
-};
-function kind(s){s=String(s||'').toLowerCase();
- if(/water/.test(s))return'water';if(/e\s?20|ethanol|blend/.test(s))return'e20';
- if(/petrol|gasoline/.test(s))return'petrol';if(/air|dry/.test(s))return'air';return'other'}
-function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);if(v===null)localStorage.removeItem(k);else localStorage.setItem(k,v)}catch(e){}return null}
+(function () {
+  'use strict';
 
-var st={demo:false,fails:0,busy:false,hist:[],at:0,last:null,kind:'',status:'',cur:null,samples:[],base:null};
-function baseKey(){return st.demo?'tt2.base.demo':'tt2.base'}
-function loadBase(){var b=parseFloat(ls(baseKey()));st.base=b>0?b:(st.demo?7600:null);showBase()}
-function toast(m){var t=$('toast');t.textContent=m;t.classList.add('on');clearTimeout(toast.h);toast.h=setTimeout(function(){t.classList.remove('on')},2600)}
+  var POLL_INTERVAL_MS = 500;
+  var REQUEST_TIMEOUT_MS = 1500;
+  var CHART_POINTS = 40;
+  var DEMO_BASELINE_HZ = 7600;
 
-function tween(el,to,dp){
- if(to==null||!isFinite(to)){el._v=null;el.textContent='--';return}
- var from=el._v==null?to:el._v;el._v=to;
- if(RM||from===to){el.textContent=to.toFixed(dp);return}
- var t0=performance.now();cancelAnimationFrame(el._r);
- (function f(n){var k=Math.min(1,(n-t0)/400),e=1-Math.pow(1-k,3);el.textContent=(from+(to-from)*e).toFixed(dp);if(k<1)el._r=requestAnimationFrame(f)})(t0)}
+  // The contamination index goes from 0 at this % drop (clean petrol) to 100 (water)
+  var PETROL_DROP_PERCENT = 45;
+  var WATER_DROP_PERCENT = 90;
 
-function conn(ok){
- var p=$('pill');
- if(st.demo){p.className='pill demo';$('pt').textContent='Demo simulation'}
- else if(ok){p.className='pill ok';$('pt').textContent='Connected'}
- else{p.className='pill bad';$('pt').textContent='Disconnected / Reconnecting...'}
- $('main').classList.toggle('stale',!ok&&!st.demo&&st.last!=null)}
+  var FUEL_TYPES = {
+    air:    { color: '#64748b', description: 'Probe is in open air or the tank is dry.' },
+    petrol: { color: '#10b981', description: 'Clean petrol. Safe to use.' },
+    e20:    { color: '#f59e0b', description: 'Petrol blended with about 20% ethanol. Check that the vehicle supports E20.' },
+    water:  { color: '#ef4444', description: 'Water contamination detected. Do not use this fuel.' },
+    other:  { color: '#38bdf8', description: 'Status reported by the ESP32.' }
+  };
 
-function get(){
- if(st.demo)return Promise.resolve(sim());
- var c=new AbortController(),t=setTimeout(function(){c.abort()},TIMEOUT);
- return fetch('/data',{cache:'no-store',signal:c.signal}).then(function(r){clearTimeout(t);if(!r.ok)throw new Error('HTTP '+r.status);return r.json()},function(e){clearTimeout(t);throw e})}
-function tick(){
- if(st.busy)return;st.busy=true;
- get().then(function(d){
-  var f=Number(d&&d.freq);if(!isFinite(f))throw new Error('bad data');
-  st.fails=0;conn(true);render(f,d.temp==null?null:Number(d.temp),String(d.status||'Unknown'));
- }).catch(function(){st.fails++;if(st.fails>=2||!st.last)conn(false)})
- .then(function(){st.busy=false})}
+  var reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-var D={i:0,t:0,f:7600,tp:27.6,s:'Air / Dry'};
-var SEQ=[['Air / Dry',7600],['Pure Petrol',3825],['Air / Dry',7600],['E20 Blend',2600],['Air / Dry',7600],['Water Detected',700]];
-function sim(){
- var n=Date.now();if(!D.t)D.t=n;
- if(n-D.t>6000){D.i=(D.i+1)%SEQ.length;D.t=n}
- var s=SEQ[D.i];D.f+=(s[1]-D.f)*.6;
- D.s=D.f>6000?'Air / Dry':D.f>3200?'Pure Petrol':D.f>1700?'E20 Blend':'Water Detected';
- D.tp+=(28.4-D.tp)*.05+(Math.random()-.5)*.1;
- return{freq:Math.round(D.f*(1+(Math.random()-.5)*.006)),temp:+D.tp.toFixed(1),status:D.s}}
+  function byId(id) {
+    return document.getElementById(id);
+  }
 
-function drop(f){return st.base?(st.base-f)/st.base*100:null}
-function render(f,temp,status){
- st.last=f;var k=kind(status),c=K[k];
- if(status!==st.status){
-  st.status=status;var e=$('st');e.textContent=status;
-  e.classList.remove('sw2');void e.offsetWidth;e.classList.add('sw2');
-  $('sd').textContent=c.d;
- }
- if(k!==st.kind){st.kind=k;document.documentElement.style.setProperty('--c',c.c)}
- $('alarm').classList.toggle('on',k==='water');
- var lvl=k==='air'?0:k==='water'?.85:.7;
- $('lq').style.transform='translateY('+(148*(1-lvl)-2)+'px)';$('tank').classList.toggle('dry',lvl===0);
+  // Map the status text from the ESP32 to one of the FUEL_TYPES
+  function getFuelType(status) {
+    var text = String(status || '').toLowerCase();
+    if (/water/.test(text)) return 'water';
+    if (/e\s?20|ethanol|blend/.test(text)) return 'e20';
+    if (/petrol|gasoline/.test(text)) return 'petrol';
+    if (/air|dry/.test(text)) return 'air';
+    return 'other';
+  }
 
- tween($('fq'),f,0);tween($('tp'),temp,1);
- var dr=drop(f);
- $('dr').textContent=dr==null?'--':dr.toFixed(1)+'%';
- var tags=$('tags');tags.innerHTML='';
- if(dr!=null)addTag(tags,'Drop '+dr.toFixed(1)+'% from air');
- if(temp!=null)addTag(tags,temp.toFixed(1)+' °C');
- if(dr==null||k==='air'){tween($('ix'),dr==null?null:0,0);setBar(0);$('ixn').textContent=dr==null?'Set the air baseline to enable':'No liquid on the probe'}
- else{
-  var ix=Math.max(0,Math.min(100,(dr-PETROL_DROP)/(WATER_DROP-PETROL_DROP)*100));
-  tween($('ix'),ix,0);setBar(ix);
-  $('ixn').textContent=ix<15?'Clean fuel':ix<35?'Low ethanol content':ix<75?'Ethanol blend range':'Water / heavy contamination';
- }
- sample(k,status,f);
- st.hist.push(f);if(st.hist.length>N)st.hist.shift();st.at=performance.now();
-}
-function addTag(p,t){var s=document.createElement('span');s.className='tag';s.textContent=t;p.appendChild(s)}
-function setBar(p){var i=$('ib');i.style.width=p+'%';i.style.setProperty('--bw',(p>0?10000/p:100)+'%')}
+  // localStorage throws in some private browsing modes, so don't let that break the page
+  function loadSetting(key) {
+    try { return localStorage.getItem(key); } catch (e) { return null; }
+  }
+  function saveSetting(key, value) {
+    try {
+      if (value === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, value);
+    } catch (e) {}
+  }
 
-function sample(k,status,f){
- if(k==='air'){st.cur=null;st.pn=0;return}
- if(st.ps!==status){st.ps=status;st.pn=0}
- if(++st.pn<3&&(!st.cur||st.cur.s!==status))return;
- if(!st.cur||st.cur.s!==status){st.cur={s:status,k:k,v:[],t:new Date().toLocaleTimeString()};st.samples.unshift(st.cur);if(st.samples.length>6)st.samples.pop()}
- st.cur.v.push(f);if(st.cur.v.length>60)st.cur.v.shift();drawSamples()}
-function med(a){var s=a.slice().sort(function(x,y){return x-y}),m=s.length>>1;return s.length%2?s[m]:(s[m-1]+s[m])/2}
-function drawSamples(){
- var tb=$('smp');tb.innerHTML='';
- if(!st.samples.length){tb.innerHTML='<tr><td colspan="4" class="k">Dipped samples appear here.</td></tr>';return}
- st.samples.forEach(function(s){
-  var a=med(s.v),d=drop(a),tr=document.createElement('tr');
-  var c1=document.createElement('td');c1.className='m';c1.textContent=s.t;
-  var c2=document.createElement('td'),dot=document.createElement('span');dot.className='dot';dot.style.background=K[s.k].c;c2.appendChild(dot);c2.appendChild(document.createTextNode(s.s));
-  var c3=document.createElement('td');c3.className='m';c3.textContent=Math.round(a);
-  var c4=document.createElement('td');c4.className='m';c4.textContent=d==null?'--':d.toFixed(1)+'%';
-  tr.appendChild(c1);tr.appendChild(c2);tr.appendChild(c3);tr.appendChild(c4);tb.appendChild(tr)})}
-function showBase(){$('bs').textContent=st.base?Math.round(st.base)+' Hz':'Not set'}
+  var state = {
+    demoMode: false,
+    failedRequests: 0,
+    waitingForReply: false,
+    history: [],          // last CHART_POINTS frequencies for the chart
+    lastUpdate: 0,        // when the last reading came in (for the chart animation)
+    lastFrequency: null,
+    fuelType: '',
+    status: '',
+    baseline: null,
+    samples: [],          // rows of the samples table, newest first
+    currentSample: null,
+    candidateStatus: '',
+    candidateCount: 0
+  };
 
-var cv=$('cv'),g=cv.getContext('2d'),yl=null,yh=null;
-function frame(now){
- var dpr=window.devicePixelRatio||1,w=cv.clientWidth,h=cv.clientHeight;
- if(w&&h){
-  if(cv.width!==Math.round(w*dpr)||cv.height!==Math.round(h*dpr)){cv.width=Math.round(w*dpr);cv.height=Math.round(h*dpr)}
-  g.setTransform(dpr,0,0,dpr,0,0);g.clearRect(0,0,w,h);draw(now,w,h)}
- requestAnimationFrame(frame)}
-function draw(now,w,h){
- var H=st.hist,col=getComputedStyle(document.documentElement).getPropertyValue('--c').trim()||'#64748b';
- g.font='11px '+getComputedStyle(document.body).getPropertyValue('--mono');
- if(!H.length){g.fillStyle='#8a97a3';g.textAlign='center';g.fillText('Waiting for readings'+'...'.slice(0,1+Math.floor(now/400)%3),w/2,h/2);return}
- var lo=Math.min.apply(null,H),hi=Math.max.apply(null,H);
- if(st.base){lo=Math.min(lo,st.base);hi=Math.max(hi,st.base)}
- var pad=Math.max(50,(hi-lo)*.15);lo-=pad;hi+=pad;
- if(yl==null||RM){yl=lo;yh=hi}else{yl+=(lo-yl)*.12;yh+=(hi-yh)*.12}
- var L=50,R=12,T=10,B=10,pw=w-L-R,ph=h-T-B,step=pw/(N-1);
- var p=RM?1:Math.min(1,(now-st.at)/POLL),sh=(1-(1-Math.pow(1-p,3)))*step;
- var X=function(i){return L+pw-(H.length-1-i)*step+sh},Y=function(v){return T+ph*(1-(v-yl)/(yh-yl))};
- g.strokeStyle='#222d36';g.fillStyle='#8a97a3';g.textAlign='right';g.lineWidth=1;
- for(var k=0;k<=4;k++){var v=yl+(yh-yl)*k/4,y=Y(v);g.beginPath();g.moveTo(L,y);g.lineTo(w-R,y);g.stroke();g.fillText(Math.round(v),L-8,y+4)}
- if(st.base){var by=Y(st.base);g.setLineDash([6,5]);g.strokeStyle='#f5a524';g.beginPath();g.moveTo(L,by);g.lineTo(w-R,by);g.stroke();g.setLineDash([]);g.fillStyle='#f5a524';g.textAlign='left';g.fillText('Air baseline',L+6,by-6)}
- g.save();g.beginPath();g.rect(L,0,pw,h);g.clip();
- var pts=H.map(function(v,i){return[X(i),Y(v)]});
- function path(){g.moveTo(pts[0][0],pts[0][1]);
-  for(var i=1;i<pts.length-1;i++){var mx=(pts[i][0]+pts[i+1][0])/2,my=(pts[i][1]+pts[i+1][1])/2;g.quadraticCurveTo(pts[i][0],pts[i][1],mx,my)}
-  if(pts.length>1){var e=pts[pts.length-1];g.lineTo(e[0],e[1])}}
- var gr=g.createLinearGradient(0,T,0,h);gr.addColorStop(0,col+'55');gr.addColorStop(1,col+'00');
- g.beginPath();path();g.lineTo(pts[pts.length-1][0],h);g.lineTo(pts[0][0],h);g.closePath();g.fillStyle=gr;g.fill();
- g.beginPath();path();g.strokeStyle=col;g.lineWidth=2.5;g.lineJoin='round';g.stroke();
- var hd=pts[pts.length-1],q=RM?0:(now%1400)/1400;
- g.beginPath();g.arc(hd[0],hd[1],4+q*12,0,7);g.fillStyle=col+Math.round(90*(1-q)).toString(16).padStart(2,'0');g.fill();
- g.beginPath();g.arc(hd[0],hd[1],4.5,0,7);g.fillStyle=col;g.fill();
- g.restore()}
-requestAnimationFrame(frame);
+  function baselineKey() {
+    return state.demoMode ? 'truetank.baseline.demo' : 'truetank.baseline';
+  }
 
-$('demo').onchange=function(){
- st.demo=this.checked;st.fails=0;st.hist=[];st.samples=[];st.cur=null;st.last=null;st.status='';st.kind='';yl=null;
- D.i=0;D.t=0;D.f=7600;D.s='Air / Dry';
- loadBase();drawSamples();conn(st.demo);tick()};
-$('tare').onclick=function(){
- if(st.last==null){toast('No reading yet. Connect to the ESP32 or turn on demo mode.');return}
- st.base=st.last;ls(baseKey(),String(st.base));showBase();drawSamples();
- toast('Air baseline set to '+Math.round(st.base)+' Hz')};
-$('clr').onclick=function(){st.base=null;ls(baseKey(),null);showBase();drawSamples();$('dr').textContent='--';toast('Baseline cleared')};
+  function loadBaseline() {
+    var saved = parseFloat(loadSetting(baselineKey()));
+    if (saved > 0) state.baseline = saved;
+    else state.baseline = state.demoMode ? DEMO_BASELINE_HZ : null;
+    showBaseline();
+  }
 
-loadBase();conn(false);tick();setInterval(tick,POLL);
+  function showBaseline() {
+    byId('baseline-value').textContent = state.baseline ? Math.round(state.baseline) + ' Hz' : 'Not set';
+  }
+
+  var toastTimer = null;
+  function showToast(message) {
+    var toast = byId('toast');
+    toast.textContent = message;
+    toast.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { toast.classList.remove('show'); }, 2600);
+  }
+
+  // Roll a number to its new value instead of jumping
+  function animateNumber(element, target, decimals) {
+    if (target == null || !isFinite(target)) {
+      element.shownValue = null;
+      element.textContent = '--';
+      return;
+    }
+    var start = element.shownValue == null ? target : element.shownValue;
+    element.shownValue = target;
+    if (reduceMotion || start === target) {
+      element.textContent = target.toFixed(decimals);
+      return;
+    }
+    var startTime = performance.now();
+    cancelAnimationFrame(element.animationId);
+    function step(now) {
+      var progress = Math.min(1, (now - startTime) / 400);
+      var eased = 1 - Math.pow(1 - progress, 3);
+      element.textContent = (start + (target - start) * eased).toFixed(decimals);
+      if (progress < 1) element.animationId = requestAnimationFrame(step);
+    }
+    step(startTime);
+  }
+
+  function setConnection(connected) {
+    var pill = byId('connection-pill');
+    var text = byId('connection-text');
+    if (state.demoMode) {
+      pill.className = 'pill demo';
+      text.textContent = 'Demo simulation';
+    } else if (connected) {
+      pill.className = 'pill ok';
+      text.textContent = 'Connected';
+    } else {
+      pill.className = 'pill bad';
+      text.textContent = 'Disconnected / Reconnecting...';
+    }
+    // fade out the old numbers while the ESP32 isn't answering
+    byId('main').classList.toggle('stale', !connected && !state.demoMode && state.lastFrequency != null);
+  }
+
+  function fetchReading() {
+    if (state.demoMode) return Promise.resolve(nextDemoReading());
+
+    var controller = new AbortController();
+    var timer = setTimeout(function () { controller.abort(); }, REQUEST_TIMEOUT_MS);
+    return fetch('/data', { cache: 'no-store', signal: controller.signal }).then(
+      function (response) {
+        clearTimeout(timer);
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        return response.json();
+      },
+      function (error) {
+        clearTimeout(timer);
+        throw error;
+      }
+    );
+  }
+
+  function poll() {
+    if (state.waitingForReply) return;
+    state.waitingForReply = true;
+
+    fetchReading()
+      .then(function (data) {
+        var frequency = Number(data && data.freq);
+        if (!isFinite(frequency)) throw new Error('bad data');
+        state.failedRequests = 0;
+        setConnection(true);
+        var temperature = data.temp == null ? null : Number(data.temp);
+        showReading(frequency, temperature, String(data.status || 'Unknown'));
+      })
+      .catch(function () {
+        state.failedRequests++;
+        if (state.failedRequests >= 2 || state.lastFrequency == null) setConnection(false);
+      })
+      .then(function () {
+        state.waitingForReply = false;
+      });
+  }
+
+  // ---------- Demo mode: fake readings that go through each liquid ----------
+  var DEMO_STEPS = [
+    { status: 'Air / Dry',      frequency: 7600 },
+    { status: 'Pure Petrol',    frequency: 3825 },
+    { status: 'Air / Dry',      frequency: 7600 },
+    { status: 'E20 Blend',      frequency: 2600 },
+    { status: 'Air / Dry',      frequency: 7600 },
+    { status: 'Water Detected', frequency: 700 }
+  ];
+  var DEMO_STEP_MS = 6000;
+  var demo = {};
+
+  function resetDemo() {
+    demo = { step: 0, stepStart: 0, frequency: DEMO_BASELINE_HZ, temperature: 27.6 };
+  }
+
+  function nextDemoReading() {
+    var now = Date.now();
+    if (!demo.stepStart) demo.stepStart = now;
+    if (now - demo.stepStart > DEMO_STEP_MS) {
+      demo.step = (demo.step + 1) % DEMO_STEPS.length;
+      demo.stepStart = now;
+    }
+
+    var target = DEMO_STEPS[demo.step].frequency;
+    demo.frequency += (target - demo.frequency) * 0.6;
+
+    var status;
+    if (demo.frequency > 6000) status = 'Air / Dry';
+    else if (demo.frequency > 3200) status = 'Pure Petrol';
+    else if (demo.frequency > 1700) status = 'E20 Blend';
+    else status = 'Water Detected';
+
+    demo.temperature += (28.4 - demo.temperature) * 0.05 + (Math.random() - 0.5) * 0.1;
+    var noise = 1 + (Math.random() - 0.5) * 0.006;
+
+    return {
+      freq: Math.round(demo.frequency * noise),
+      temp: Number(demo.temperature.toFixed(1)),
+      status: status
+    };
+  }
+
+  // ---------- Showing a reading ----------
+  // How far (in %) the frequency is below the air baseline
+  function dropPercent(frequency) {
+    if (!state.baseline) return null;
+    return (state.baseline - frequency) / state.baseline * 100;
+  }
+
+  function showReading(frequency, temperature, status) {
+    state.lastFrequency = frequency;
+    var fuelType = getFuelType(status);
+    var fuel = FUEL_TYPES[fuelType];
+
+    if (status !== state.status) {
+      state.status = status;
+      var statusText = byId('status-text');
+      statusText.textContent = status;
+      statusText.classList.remove('swap');
+      void statusText.offsetWidth;   // forces the animation to restart
+      statusText.classList.add('swap');
+      byId('status-description').textContent = fuel.description;
+    }
+    if (fuelType !== state.fuelType) {
+      state.fuelType = fuelType;
+      document.documentElement.style.setProperty('--status-color', fuel.color);
+    }
+    byId('alarm').classList.toggle('on', fuelType === 'water');
+
+    // fill the tank drawing
+    var level = 0.7;
+    if (fuelType === 'air') level = 0;
+    if (fuelType === 'water') level = 0.85;
+    byId('liquid').style.transform = 'translateY(' + (148 * (1 - level) - 2) + 'px)';
+    byId('tank').classList.toggle('dry', level === 0);
+
+    animateNumber(byId('frequency'), frequency, 0);
+    animateNumber(byId('temperature'), temperature, 1);
+
+    var drop = dropPercent(frequency);
+    byId('drop-value').textContent = drop == null ? '--' : drop.toFixed(1) + '%';
+
+    var tags = byId('tags');
+    tags.innerHTML = '';
+    if (drop != null) addTag(tags, 'Drop ' + drop.toFixed(1) + '% from air');
+    if (temperature != null) addTag(tags, temperature.toFixed(1) + ' °C');
+
+    showContaminationIndex(drop, fuelType);
+    recordSample(fuelType, status, frequency);
+
+    state.history.push(frequency);
+    if (state.history.length > CHART_POINTS) state.history.shift();
+    state.lastUpdate = performance.now();
+  }
+
+  function showContaminationIndex(drop, fuelType) {
+    var note = byId('index-note');
+    if (drop == null || fuelType === 'air') {
+      animateNumber(byId('index-value'), drop == null ? null : 0, 0);
+      setIndexBar(0);
+      note.textContent = drop == null ? 'Set the air baseline to enable' : 'No liquid on the probe';
+      return;
+    }
+
+    var index = (drop - PETROL_DROP_PERCENT) / (WATER_DROP_PERCENT - PETROL_DROP_PERCENT) * 100;
+    index = Math.max(0, Math.min(100, index));
+    animateNumber(byId('index-value'), index, 0);
+    setIndexBar(index);
+
+    if (index < 15) note.textContent = 'Clean fuel';
+    else if (index < 35) note.textContent = 'Low ethanol content';
+    else if (index < 75) note.textContent = 'Ethanol blend range';
+    else note.textContent = 'Water / heavy contamination';
+  }
+
+  function addTag(parent, text) {
+    var tag = document.createElement('span');
+    tag.className = 'tag';
+    tag.textContent = text;
+    parent.appendChild(tag);
+  }
+
+  // Stretch the gradient so its colours stay in place while the bar grows
+  function setIndexBar(percent) {
+    var bar = byId('index-bar');
+    bar.style.width = percent + '%';
+    bar.style.setProperty('--bar-width', (percent > 0 ? 10000 / percent : 100) + '%');
+  }
+
+  // ---------- Samples table ----------
+  // A new row is added once the same status has been seen 3 times in a row,
+  // and it keeps collecting readings until the status changes.
+  function recordSample(fuelType, status, frequency) {
+    if (fuelType === 'air') {
+      state.currentSample = null;
+      state.candidateCount = 0;
+      return;
+    }
+    if (state.candidateStatus !== status) {
+      state.candidateStatus = status;
+      state.candidateCount = 0;
+    }
+    state.candidateCount++;
+
+    var isNewSample = !state.currentSample || state.currentSample.status !== status;
+    if (isNewSample && state.candidateCount < 3) return;
+
+    if (isNewSample) {
+      state.currentSample = {
+        status: status,
+        fuelType: fuelType,
+        readings: [],
+        time: new Date().toLocaleTimeString()
+      };
+      state.samples.unshift(state.currentSample);
+      if (state.samples.length > 6) state.samples.pop();
+    }
+
+    state.currentSample.readings.push(frequency);
+    if (state.currentSample.readings.length > 60) state.currentSample.readings.shift();
+    showSamples();
+  }
+
+  function median(values) {
+    var sorted = values.slice().sort(function (a, b) { return a - b; });
+    var middle = Math.floor(sorted.length / 2);
+    if (sorted.length % 2) return sorted[middle];
+    return (sorted[middle - 1] + sorted[middle]) / 2;
+  }
+
+  function makeCell(text) {
+    var cell = document.createElement('td');
+    cell.className = 'mono';
+    cell.textContent = text;
+    return cell;
+  }
+
+  function showSamples() {
+    var tableBody = byId('sample-rows');
+    tableBody.innerHTML = '';
+    if (!state.samples.length) {
+      tableBody.innerHTML = '<tr><td colspan="4" class="label">Dipped samples appear here.</td></tr>';
+      return;
+    }
+
+    state.samples.forEach(function (sample) {
+      var medianHz = median(sample.readings);
+      var drop = dropPercent(medianHz);
+
+      var dot = document.createElement('span');
+      dot.className = 'dot';
+      dot.style.background = FUEL_TYPES[sample.fuelType].color;
+      var nameCell = document.createElement('td');
+      nameCell.appendChild(dot);
+      nameCell.appendChild(document.createTextNode(sample.status));
+
+      var row = document.createElement('tr');
+      row.appendChild(makeCell(sample.time));
+      row.appendChild(nameCell);
+      row.appendChild(makeCell(Math.round(medianHz)));
+      row.appendChild(makeCell(drop == null ? '--' : drop.toFixed(1) + '%'));
+      tableBody.appendChild(row);
+    });
+  }
+
+  // ---------- Frequency chart ----------
+  var canvas = byId('chart');
+  var ctx = canvas.getContext('2d');
+  var axisMin = null;   // the y axis range eases towards the data instead of jumping
+  var axisMax = null;
+
+  function drawFrame(now) {
+    var pixelRatio = window.devicePixelRatio || 1;
+    var width = canvas.clientWidth;
+    var height = canvas.clientHeight;
+    if (width && height) {
+      var pixelWidth = Math.round(width * pixelRatio);
+      var pixelHeight = Math.round(height * pixelRatio);
+      if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+        canvas.width = pixelWidth;
+        canvas.height = pixelHeight;
+      }
+      ctx.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
+      ctx.clearRect(0, 0, width, height);
+      drawChart(now, width, height);
+    }
+    requestAnimationFrame(drawFrame);
+  }
+
+  function drawChart(now, width, height) {
+    var history = state.history;
+    var lineColor = getComputedStyle(document.documentElement).getPropertyValue('--status-color').trim() || '#64748b';
+    ctx.font = '11px ' + getComputedStyle(document.body).getPropertyValue('--mono');
+
+    if (!history.length) {
+      var dots = '...'.slice(0, 1 + Math.floor(now / 400) % 3);
+      ctx.fillStyle = '#8a97a3';
+      ctx.textAlign = 'center';
+      ctx.fillText('Waiting for readings' + dots, width / 2, height / 2);
+      return;
+    }
+
+    // y range covers the readings and the baseline, plus some padding
+    var low = Math.min.apply(null, history);
+    var high = Math.max.apply(null, history);
+    if (state.baseline) {
+      low = Math.min(low, state.baseline);
+      high = Math.max(high, state.baseline);
+    }
+    var padding = Math.max(50, (high - low) * 0.15);
+    low -= padding;
+    high += padding;
+    if (axisMin == null || reduceMotion) {
+      axisMin = low;
+      axisMax = high;
+    } else {
+      axisMin += (low - axisMin) * 0.12;
+      axisMax += (high - axisMax) * 0.12;
+    }
+
+    var marginLeft = 50, marginRight = 12, marginTop = 10, marginBottom = 10;
+    var plotWidth = width - marginLeft - marginRight;
+    var plotHeight = height - marginTop - marginBottom;
+    var spacing = plotWidth / (CHART_POINTS - 1);
+
+    // slide the line to the left smoothly between two readings
+    var progress = reduceMotion ? 1 : Math.min(1, (now - state.lastUpdate) / POLL_INTERVAL_MS);
+    var slide = Math.pow(1 - progress, 3) * spacing;
+
+    function xFor(i) {
+      return marginLeft + plotWidth - (history.length - 1 - i) * spacing + slide;
+    }
+    function yFor(value) {
+      return marginTop + plotHeight * (1 - (value - axisMin) / (axisMax - axisMin));
+    }
+
+    // grid lines with Hz labels
+    ctx.strokeStyle = '#222d36';
+    ctx.fillStyle = '#8a97a3';
+    ctx.textAlign = 'right';
+    ctx.lineWidth = 1;
+    for (var line = 0; line <= 4; line++) {
+      var value = axisMin + (axisMax - axisMin) * line / 4;
+      var y = yFor(value);
+      ctx.beginPath();
+      ctx.moveTo(marginLeft, y);
+      ctx.lineTo(width - marginRight, y);
+      ctx.stroke();
+      ctx.fillText(Math.round(value), marginLeft - 8, y + 4);
+    }
+
+    // dashed air baseline
+    if (state.baseline) {
+      var baselineY = yFor(state.baseline);
+      ctx.setLineDash([6, 5]);
+      ctx.strokeStyle = '#f5a524';
+      ctx.beginPath();
+      ctx.moveTo(marginLeft, baselineY);
+      ctx.lineTo(width - marginRight, baselineY);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = '#f5a524';
+      ctx.textAlign = 'left';
+      ctx.fillText('Air baseline', marginLeft + 6, baselineY - 6);
+    }
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(marginLeft, 0, plotWidth, height);
+    ctx.clip();
+
+    var points = history.map(function (value, i) { return [xFor(i), yFor(value)]; });
+    var newest = points[points.length - 1];
+
+    // smooth curve through the points
+    function tracePath() {
+      ctx.moveTo(points[0][0], points[0][1]);
+      for (var i = 1; i < points.length - 1; i++) {
+        var midX = (points[i][0] + points[i + 1][0]) / 2;
+        var midY = (points[i][1] + points[i + 1][1]) / 2;
+        ctx.quadraticCurveTo(points[i][0], points[i][1], midX, midY);
+      }
+      if (points.length > 1) ctx.lineTo(newest[0], newest[1]);
+    }
+
+    var areaFill = ctx.createLinearGradient(0, marginTop, 0, height);
+    areaFill.addColorStop(0, lineColor + '55');
+    areaFill.addColorStop(1, lineColor + '00');
+    ctx.beginPath();
+    tracePath();
+    ctx.lineTo(newest[0], height);
+    ctx.lineTo(points[0][0], height);
+    ctx.closePath();
+    ctx.fillStyle = areaFill;
+    ctx.fill();
+
+    ctx.beginPath();
+    tracePath();
+    ctx.strokeStyle = lineColor;
+    ctx.lineWidth = 2.5;
+    ctx.lineJoin = 'round';
+    ctx.stroke();
+
+    // pulsing dot on the newest reading
+    var pulse = reduceMotion ? 0 : (now % 1400) / 1400;
+    var pulseAlpha = Math.round(90 * (1 - pulse)).toString(16).padStart(2, '0');
+    ctx.beginPath();
+    ctx.arc(newest[0], newest[1], 4 + pulse * 12, 0, Math.PI * 2);
+    ctx.fillStyle = lineColor + pulseAlpha;
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(newest[0], newest[1], 4.5, 0, Math.PI * 2);
+    ctx.fillStyle = lineColor;
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  // ---------- Buttons ----------
+  byId('demo-toggle').onchange = function () {
+    state.demoMode = this.checked;
+    state.failedRequests = 0;
+    state.history = [];
+    state.samples = [];
+    state.currentSample = null;
+    state.lastFrequency = null;
+    state.status = '';
+    state.fuelType = '';
+    axisMin = null;
+    resetDemo();
+    loadBaseline();
+    showSamples();
+    setConnection(state.demoMode);
+    poll();
+  };
+
+  byId('set-baseline').onclick = function () {
+    if (state.lastFrequency == null) {
+      showToast('No reading yet. Connect to the ESP32 or turn on demo mode.');
+      return;
+    }
+    // re-zero the ESP32 as well, so the LCD and the dashboard agree
+    if (!state.demoMode) fetch('/zero', { cache: 'no-store' }).catch(function () {});
+    state.baseline = state.lastFrequency;
+    saveSetting(baselineKey(), String(state.baseline));
+    showBaseline();
+    showSamples();
+    showToast('Air baseline set to ' + Math.round(state.baseline) + ' Hz');
+  };
+
+  byId('clear-baseline').onclick = function () {
+    state.baseline = null;
+    saveSetting(baselineKey(), null);
+    showBaseline();
+    showSamples();
+    byId('drop-value').textContent = '--';
+    showToast('Baseline cleared');
+  };
+
+  resetDemo();
+  loadBaseline();
+  setConnection(false);
+  poll();
+  setInterval(poll, POLL_INTERVAL_MS);
+  requestAnimationFrame(drawFrame);
 })();
 </script>
 </body>
 </html>
 )rawliteral";
 
-void IRAM_ATTR countPulse() {
+// Runs on every rising edge from the 555
+void IRAM_ATTR onPulse() {
   pulseCount++;
 }
 
-uint32_t readStableFreqHz() {
-  uint32_t samples[5];
-  for (int i = 0; i < 5; i++) {
-    uint32_t startMicros = micros();
+// Counts pulses for SAMPLE_WINDOW_MS a few times and returns the median in Hz.
+// The median throws away the odd sample that gets disturbed by Wi-Fi.
+uint32_t measureFrequencyHz() {
+  uint32_t samples[SAMPLES_PER_READING];
+
+  for (int i = 0; i < SAMPLES_PER_READING; i++) {
+    uint32_t startTime = micros();
     noInterrupts();
     pulseCount = 0;
     interrupts();
 
-    delay(20);
+    delay(SAMPLE_WINDOW_MS);
 
     noInterrupts();
-    uint32_t count = pulseCount;
-    uint32_t elapsed = micros() - startMicros;
+    uint32_t pulses = pulseCount;
+    uint32_t elapsedMicros = micros() - startTime;
     interrupts();
 
-    samples[i] = (uint32_t)((count * 1000000ULL) / elapsed);
+    samples[i] = (uint32_t)((pulses * 1000000ULL) / elapsedMicros);
   }
 
-  for (int i = 0; i < 4; i++) {
-    for (int j = i + 1; j < 5; j++) {
-      if (samples[j] < samples[i]) {
-        uint32_t tmp = samples[i];
-        samples[i] = samples[j];
-        samples[j] = tmp;
-      }
+  // insertion sort, it's only 5 numbers
+  for (int i = 1; i < SAMPLES_PER_READING; i++) {
+    uint32_t value = samples[i];
+    int j = i - 1;
+    while (j >= 0 && samples[j] > value) {
+      samples[j + 1] = samples[j];
+      j--;
     }
+    samples[j + 1] = value;
   }
-  return samples[2];
+  return samples[SAMPLES_PER_READING / 2];
 }
 
-String classifyByDrop(float dropHz) {
-  if (dropHz < 800)   return "Air / Dry";
-  if (dropHz < 4500)  return "Pure Petrol";
-  if (dropHz < 12000) return "E20 Blend";
+String getFuelStatus(float dropHz) {
+  if (dropHz < AIR_LIMIT_HZ)    return "Air / Dry";
+  if (dropHz < PETROL_LIMIT_HZ) return "Pure Petrol";
+  if (dropHz < E20_LIMIT_HZ)    return "E20 Blend";
   return "Water Detected";
 }
 
-void handleRoot() {
-  server.send_P(200, "text/html", INDEX_HTML);
+// Probe has to be dry for this
+void measureAirBaseline() {
+  float total = 0;
+  for (int i = 0; i < AIR_READINGS; i++) {
+    total += measureFrequencyHz();
+  }
+  airBaselineHz = total / AIR_READINGS;
+  frequencyHz = airBaselineHz;
 }
 
+void handleDashboard() {
+  webServer.send_P(200, "text/html", DASHBOARD_HTML);
+}
+
+// GET /data  ->  {"freq":..,"base":..,"drop":..,"temp":..,"status":".."}
 void handleData() {
-  int drop = (int)(airBaseline - smoothFreq);
+  int dropHz = (int)(airBaselineHz - frequencyHz);
+  String temp = isnan(fuelTempC) ? String("null") : String(fuelTempC, 1);
+
   String json = "{";
-  json += "\"freq\":" + String((int)smoothFreq) + ",";
-  json += "\"base\":" + String((int)airBaseline) + ",";
-  json += "\"drop\":" + String(drop) + ",";
-  json += "\"temp\":" + String(currentTemp, 1) + ",";
+  json += "\"freq\":" + String((int)frequencyHz) + ",";
+  json += "\"base\":" + String((int)airBaselineHz) + ",";
+  json += "\"drop\":" + String(dropHz) + ",";
+  json += "\"temp\":" + temp + ",";
   json += "\"status\":\"" + fuelStatus + "\"";
   json += "}";
-  server.send(200, "application/json", json);
+  webServer.send(200, "application/json", json);
+}
+
+// GET /zero  ->  measure air again (the "Set Air Baseline" button calls this)
+void handleZero() {
+  measureAirBaseline();
+  webServer.send(200, "application/json", "{\"base\":" + String((int)airBaselineHz) + "}");
+}
+
+void updateLcd(float dropHz) {
+  lcd.setCursor(0, 0);
+  lcd.print(fuelStatus + "        ");
+
+  lcd.setCursor(0, 1);
+  lcd.print("D:");
+  lcd.print((int)dropHz);
+  lcd.print(" T:");
+  if (isnan(fuelTempC)) lcd.print("--.-");
+  else lcd.print(fuelTempC, 1);
+  lcd.print("C   ");
 }
 
 void setup() {
   Serial.begin(115200);
 
-  Wire.begin(21, 22);
+  Wire.begin(LCD_SDA_PIN, LCD_SCL_PIN);
   lcd.init();
   lcd.backlight();
   lcd.setCursor(0, 0);
@@ -427,58 +965,60 @@ void setup() {
   lcd.setCursor(0, 1);
   lcd.print("Zeroing Air...");
 
-  sensors.begin();
+  // Don't wait the ~750 ms for each temperature conversion, we pick it up in loop()
+  tempSensor.begin();
+  tempSensor.setWaitForConversion(false);
+  tempSensor.requestTemperatures();
 
-  pinMode(PULSE_PIN, INPUT);
-  attachInterrupt(digitalPinToInterrupt(PULSE_PIN), countPulse, RISING);
+  pinMode(NE555_OUTPUT_PIN, INPUT);
+  attachInterrupt(digitalPinToInterrupt(NE555_OUTPUT_PIN), onPulse, RISING);
 
   delay(500);
-  float sum = 0;
-  for (int i = 0; i < 10; i++) {
-    sum += readStableFreqHz();
-  }
-  airBaseline = sum / 10.0;
-  smoothFreq = airBaseline;
+  measureAirBaseline();
 
-  WiFi.softAP(apSSID, apPASS);
-  server.enableCORS(true);
-  server.on("/", HTTP_GET, handleRoot);
-  server.on("/data", HTTP_GET, handleData);
-  server.begin();
+  WiFi.softAP(WIFI_NAME, WIFI_PASSWORD);
+  webServer.enableCORS(true);
+  webServer.on("/", HTTP_GET, handleDashboard);
+  webServer.on("/data", HTTP_GET, handleData);
+  webServer.on("/zero", HTTP_GET, handleZero);
+  webServer.begin();
+
+  Serial.printf("Wi-Fi: %s   dashboard: http://%s\n", WIFI_NAME, WiFi.softAPIP().toString().c_str());
+  Serial.printf("Air baseline: %.0f Hz\n", airBaselineHz);
 
   lcd.clear();
 }
 
 void loop() {
-  server.handleClient();
+  webServer.handleClient();
 
-  static unsigned long lastRead = 0;
-  if (millis() - lastRead >= 400) {
-    lastRead = millis();
+  static unsigned long lastReadTime = 0;
+  static unsigned long lastTempTime = 0;
 
-    uint32_t rawHz = readStableFreqHz();
-    float candidate = (0.2 * rawHz) + (0.8 * smoothFreq);
-    if (abs(candidate - smoothFreq) > 25) {
-      smoothFreq = candidate;
-    }
+  if (millis() - lastReadTime < READ_EVERY_MS) return;
+  lastReadTime = millis();
 
-    detachInterrupt(digitalPinToInterrupt(PULSE_PIN));
-    sensors.requestTemperatures();
-    float t = sensors.getTempCByIndex(0);
-    attachInterrupt(digitalPinToInterrupt(PULSE_PIN), countPulse, RISING);
-    if (t != DEVICE_DISCONNECTED_C) currentTemp = t;
-
-    float dropHz = airBaseline - smoothFreq;
-    fuelStatus = classifyByDrop(dropHz);
-
-    lcd.setCursor(0, 0);
-    lcd.print(fuelStatus + "        ");
-
-    lcd.setCursor(0, 1);
-    lcd.print("D:");
-    lcd.print((int)dropHz);
-    lcd.print(" T:");
-    lcd.print(currentTemp, 1);
-    lcd.print("C   ");
+  // smooth the reading, and ignore tiny changes so the display doesn't flicker
+  float newReading = SMOOTHING * measureFrequencyHz() + (1 - SMOOTHING) * frequencyHz;
+  if (fabsf(newReading - frequencyHz) > IGNORE_CHANGE_HZ) {
+    frequencyHz = newReading;
   }
+
+  // Temperature once a second. The pulse interrupt is switched off while we talk
+  // to the DS18B20 because OneWire needs exact timing.
+  if (millis() - lastTempTime >= TEMP_EVERY_MS) {
+    lastTempTime = millis();
+    detachInterrupt(digitalPinToInterrupt(NE555_OUTPUT_PIN));
+    float reading = tempSensor.getTempCByIndex(0);
+    tempSensor.requestTemperatures();   // start the next one, returns straight away
+    attachInterrupt(digitalPinToInterrupt(NE555_OUTPUT_PIN), onPulse, RISING);
+    fuelTempC = (reading == DEVICE_DISCONNECTED_C) ? NAN : reading;
+  }
+
+  float dropHz = airBaselineHz - frequencyHz;
+  fuelStatus = getFuelStatus(dropHz);
+  updateLcd(dropHz);
+
+  Serial.printf("freq=%.0f Hz  drop=%.0f Hz  temp=%.1f C  status=%s\n",
+                frequencyHz, dropHz, fuelTempC, fuelStatus.c_str());
 }
