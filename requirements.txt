@@ -1,5 +1,0 @@
-Must have an active browser installed in your mobile phone.
-If IOS : Safari , Chrome
-If Android : Chrome 
-
-Good network reception is required to ensure proper connection between ESP-32 and your mobile phone.
